@@ -25,7 +25,12 @@
 #   variable NEUSIS_TOOLING_REF      a branch, tag or commit of the tooling, default its default branch.
 #   variable NEUSIS_TOOLING_REPO     the tooling repository, default Neusis-AI-Org/neusis-security.
 #   variable NEUSIS_CODE_SCANNING    'true' turns path (a) on (same as the `code_scanning` input when called as a workflow).
-#   variable NEUSIS_AI_RUNNER        'neusiscode' (default) or 'claude' (the fallback; then the secret is the Anthropic key).
+#   secret   CODEX_AUTH_JSON         for the codex runner only: a Codex CLI `auth.json` from `codex login --device-auth`
+#                                    run in a CODEX_HOME of its own (a ChatGPT plan's login; its own session, so CI's token
+#                                    refresh never signs out the person's laptop). Codex refreshes it after about 8 days
+#                                    and the runner's copy is thrown away, so re-store it then.
+#   variable NEUSIS_AI_RUNNER        'neusiscode' (default), 'claude' (then the secret is the Anthropic key) or 'codex'
+#                                    (a ChatGPT plan through CODEX_AUTH_JSON; NEUSIS_MODEL is then a Codex model name).
 #   variable NEUSIS_FAIL_ON          critical | high (default) | medium | low.
 #   variable NEUSIS_GATE_SCOPE       'all' (default: any traced finding in the repo) or 'changed' (only ones this PR touches).
 #   variable NEUSIS_KNOWN_SARIF      path inside the app repo to the customer's own scanner results, to mark what is known.
@@ -53,6 +58,8 @@ on:
         required: false
       NEUSIS_TOOLING_TOKEN:
         required: false
+      CODEX_AUTH_JSON:
+        required: false
 
 permissions: {}
 
@@ -75,7 +82,7 @@ jobs:
       ai_status: ${{ steps.status.outputs.ai_status }}
     env:
       # A secret cannot be tested in an `if`; its presence can, through the environment.
-      HAVE_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY != '' }}
+      HAVE_KEY: ${{ (vars.NEUSIS_AI_RUNNER == 'codex' && secrets.CODEX_AUTH_JSON != '') || (vars.NEUSIS_AI_RUNNER != 'codex' && secrets.NEUSIS_MODEL_API_KEY != '') }}
       AI_RUNNER: ${{ vars.NEUSIS_AI_RUNNER || 'neusiscode' }}
     steps:
       - name: Check out the code under review
@@ -116,9 +123,14 @@ jobs:
         id: install
         env:
           NEUSIS_MODEL_API_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY }}
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
           if [ "$AI_RUNNER" = claude ]; then
             npm install --global @anthropic-ai/claude-code
+          elif [ "$AI_RUNNER" = codex ]; then
+            npm install --global @openai/codex
+            # The login goes where Codex reads it, private to the runner's user, and is never printed.
+            umask 077 && mkdir -p "$HOME/.codex" && printf '%s' "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json"
           else
             # Neusis Code's own installer (https://docs.neusis.ai, Installation). It asks for the key on a terminal, which
             # a runner lacks, so a failure here is tolerated and the key is written into its config below.
@@ -151,6 +163,13 @@ jobs:
           if [ "$AI_RUNNER" = claude ]; then
             # The same command files, linked at .claude/commands. `-p` is Claude Code's headless mode.
             claude -p "/scan $GITHUB_WORKSPACE/app" --dangerously-skip-permissions 2>&1 \
+              | python3 ci/public_log.py --only 'pass ' --tail 40 --save "$RUNNER_TEMP/ai.log"
+          elif [ "$AI_RUNNER" = codex ]; then
+            # `codex exec` has no slash commands, so the command file is expanded into the prompt (ci/command_prompt.py).
+            # Bypassing approvals and Codex's own sandbox is what a headless runner needs; the runner VM is the sandbox, and
+            # this job holds no write access to the repository.
+            codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check ${MODEL:+-m "$MODEL"} \
+                "$(python3 ci/command_prompt.py .neusiscode/command/scan.md "$GITHUB_WORKSPACE/app")" </dev/null 2>&1 \
               | python3 ci/public_log.py --only 'pass ' --tail 40 --save "$RUNNER_TEMP/ai.log"
           else
             # `neusiscode run "/scan ."` would send the text as a plain prompt: run.ts only treats `--command <name>` as a slash
