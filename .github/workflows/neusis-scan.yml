@@ -29,6 +29,8 @@
 #                                    run in a CODEX_HOME of its own (a ChatGPT plan's login; its own session, so CI's token
 #                                    refresh never signs out the person's laptop). Codex refreshes it after about 8 days
 #                                    and the runner's copy is thrown away, so re-store it then.
+#   secret   CLAUDE_CODE_OAUTH_TOKEN for the claude runner, instead of an Anthropic key: a Claude plan's token from
+#                                    `claude setup-token` (one year).
 #   variable NEUSIS_AI_RUNNER        'neusiscode' (default), 'claude' (then the secret is the Anthropic key) or 'codex'
 #                                    (a ChatGPT plan through CODEX_AUTH_JSON; NEUSIS_MODEL is then a Codex model name).
 #   variable NEUSIS_FAIL_ON          critical | high (default) | medium | low.
@@ -60,6 +62,8 @@ on:
         required: false
       CODEX_AUTH_JSON:
         required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
 
 permissions: {}
 
@@ -82,7 +86,7 @@ jobs:
       ai_status: ${{ steps.status.outputs.ai_status }}
     env:
       # A secret cannot be tested in an `if`; its presence can, through the environment.
-      HAVE_KEY: ${{ (vars.NEUSIS_AI_RUNNER == 'codex' && secrets.CODEX_AUTH_JSON != '') || (vars.NEUSIS_AI_RUNNER != 'codex' && secrets.NEUSIS_MODEL_API_KEY != '') }}
+      HAVE_KEY: ${{ (vars.NEUSIS_AI_RUNNER == 'codex' && secrets.CODEX_AUTH_JSON != '') || (vars.NEUSIS_AI_RUNNER == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN != '') || (vars.NEUSIS_AI_RUNNER != 'codex' && secrets.NEUSIS_MODEL_API_KEY != '') }}
       AI_RUNNER: ${{ vars.NEUSIS_AI_RUNNER || 'neusiscode' }}
     steps:
       - name: Check out the code under review
@@ -158,6 +162,7 @@ jobs:
         env:
           NEUSIS_MODEL_API_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY }}   # only read by the claude runner
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}   # the claude runner on a Claude plan
           MODEL: ${{ vars.NEUSIS_MODEL }}
         run: |
           if [ "$AI_RUNNER" = claude ]; then
