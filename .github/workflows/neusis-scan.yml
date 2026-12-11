@@ -1,0 +1,300 @@
+# Neusis Scan on every pull request, with no one at the keyboard (demo act 1, step 11).
+#
+# A TEMPLATE: copy it to `.github/workflows/neusis-scan.yml` in the repository to scan (the demo app's repo).
+# It checks the Neusis Security tooling out next to the app; see TOOLING below for where that comes from.
+#
+# Two jobs, split on purpose. The pull request's code is untrusted, and the AI pass reads it with every tool permission
+# granted (headless runs cannot ask). So job `scan` holds the model key and NO write access to the repository, and
+# job `report` holds write access and never runs the model or the app's code. They meet in one artifact, a JSON file
+# that `report` only parses.
+#
+#   scan    pass 1 (engines) -> pass 2 + 3 (AI review and its second check, only if the model key is set)
+#   report  SARIF -> code scanning (path a, if `code_scanning`)
+#           check run with annotations + ONE pull-request comment, updated in place (path b, works on any repo)
+#           then fails the job on a traced high or critical AI finding
+#
+# Why two ways to show findings (probed 2026-12-10): code-scanning SARIF upload is free only on PUBLIC repositories; a
+# private one needs GitHub Code Security, and the Neusis-AI-Org organisation is on the free plan. Path (b) needs neither.
+#
+# Settings, all read by name, none of them a value in this file:
+#   secret   NEUSIS_MODEL_API_KEY    the model key. Unset (or a fork's pull request, which gets no secrets): pass 1 runs, the
+#                                    AI pass is skipped, and the comment and check say so.
+#   secret   NEUSIS_TOOLING_TOKEN    read access to the tooling repository, if it is private (else github.token is used).
+#   secret   NEUSIS_TOOLING_SSH_KEY  or a read-only deploy key of the tooling repository (the demo repo's way: one repo, no
+#                                    person's token). Set, it is used instead of the token.
+#   variable NEUSIS_TOOLING_REF      a branch, tag or commit of the tooling, default its default branch.
+#   variable NEUSIS_TOOLING_REPO     the tooling repository, default Neusis-AI-Org/neusis-security.
+#   variable NEUSIS_CODE_SCANNING    'true' turns path (a) on (same as the `code_scanning` input when called as a workflow).
+#   secret   CODEX_AUTH_JSON         for the codex runner only: a Codex CLI `auth.json` from `codex login --device-auth`
+#                                    run in a CODEX_HOME of its own (a ChatGPT plan's login; its own session, so CI's token
+#                                    refresh never signs out the person's laptop). Codex refreshes it after about 8 days
+#                                    and the runner's copy is thrown away, so re-store it then.
+#   secret   CLAUDE_CODE_OAUTH_TOKEN for the claude runner, instead of an Anthropic key: a Claude plan's token from
+#                                    `claude setup-token` (one year).
+#   variable NEUSIS_AI_RUNNER        'neusiscode' (default), 'claude' (then the secret is the Anthropic key) or 'codex'
+#                                    (a ChatGPT plan through CODEX_AUTH_JSON; NEUSIS_MODEL is then a Codex model name).
+#   variable NEUSIS_FAIL_ON          critical | high (default) | medium | low.
+#   variable NEUSIS_GATE_SCOPE       'all' (default: any traced finding in the repo) or 'changed' (only ones this PR touches).
+#   variable NEUSIS_KNOWN_SARIF      path inside the app repo to the customer's own scanner results, to mark what is known.
+#   variable NEUSIS_MODEL            provider/model for Neusis Code, default its own routing (neusiscode/auto).
+#
+# PUBLIC REPOSITORIES: the job log and the artifacts are readable by anyone. So every step that runs an engine or the
+# model pipes its output through ci/public_log.py, which removes engine names, and the hand-over artifact (it carries
+# the engines' own rule ids) is deleted as soon as `report` has read it.
+#
+# TOOLING: the prototype's `scan/`, `ci/`, `.neusiscode/command/` and `demo/context/tickets/` live in the tooling repo.
+# The tickets stand in for Project Brain, so /scan reads them from there, not from the app.
+
+name: Neusis Scan
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      code_scanning:
+        description: Upload the SARIF to GitHub code scanning (public repositories, or ones with GitHub Code Security).
+        type: boolean
+        default: false
+    secrets:
+      NEUSIS_MODEL_API_KEY:
+        required: false
+      NEUSIS_TOOLING_TOKEN:
+        required: false
+      CODEX_AUTH_JSON:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: neusis-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOOLING_REPO: ${{ vars.NEUSIS_TOOLING_REPO || 'Neusis-AI-Org/neusis-security' }}
+  FAIL_ON: ${{ vars.NEUSIS_FAIL_ON || 'high' }}
+
+jobs:
+  scan:
+    name: Pass 1 engines, passes 2 and 3 AI review
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      ai_status: ${{ steps.status.outputs.ai_status }}
+    env:
+      # A secret cannot be tested in an `if`; its presence can, through the environment.
+      HAVE_KEY: ${{ (vars.NEUSIS_AI_RUNNER == 'codex' && secrets.CODEX_AUTH_JSON != '') || (vars.NEUSIS_AI_RUNNER == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN != '') || (vars.NEUSIS_AI_RUNNER != 'codex' && secrets.NEUSIS_MODEL_API_KEY != '') }}
+      AI_RUNNER: ${{ vars.NEUSIS_AI_RUNNER || 'neusiscode' }}
+    steps:
+      - name: Check out the code under review
+        uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+
+      - name: Check out the Neusis Security tooling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TOOLING_REPO }}
+          ref: ${{ vars.NEUSIS_TOOLING_REF }}
+          token: ${{ secrets.NEUSIS_TOOLING_TOKEN || github.token }}
+          ssh-key: ${{ secrets.NEUSIS_TOOLING_SSH_KEY }}
+          path: tooling
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v5   # the engines run through uvx; nothing is installed system-wide
+
+      - name: Pass 1, the Neusis engines
+        shell: bash   # pipefail: the scan's own exit status, not the log filter's
+        env:
+          KNOWN_SARIF: ${{ vars.NEUSIS_KNOWN_SARIF }}
+        run: |
+          known=()
+          if [ -n "$KNOWN_SARIF" ] && [ -f "app/$KNOWN_SARIF" ]; then
+            # /scan looks for <app>-customer-scanner.sarif beside the app, so give it one there as well.
+            cp "app/$KNOWN_SARIF" "$GITHUB_WORKSPACE/app-customer-scanner.sarif"
+            known=(--known "$GITHUB_WORKSPACE/app-customer-scanner.sarif")
+          fi
+          python3 tooling/scan/neusis_scan.py engines "$GITHUB_WORKSPACE/app" "${known[@]}" 2>&1 \
+            | python3 tooling/ci/public_log.py --save "$RUNNER_TEMP/pass1.log"
+          cp app/.neusis/findings.json neusis-findings.json   # a copy outside the hidden folder: artifacts skip those
+
+      - name: Install the AI runner
+        if: env.HAVE_KEY == 'true'
+        id: install
+        env:
+          NEUSIS_MODEL_API_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY }}
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          if [ "$AI_RUNNER" = claude ]; then
+            npm install --global @anthropic-ai/claude-code
+          elif [ "$AI_RUNNER" = codex ]; then
+            npm install --global @openai/codex
+            # The login goes where Codex reads it, private to the runner's user, and is never printed.
+            umask 077 && mkdir -p "$HOME/.codex" && printf '%s' "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json"
+          else
+            # Neusis Code's own installer (https://docs.neusis.ai, Installation). It asks for the key on a terminal, which
+            # a runner lacks, so a failure here is tolerated and the key is written into its config below.
+            curl -fsSL https://get.neusis.ai/install.sh | bash </dev/null || true
+            for d in "$HOME/.neusiscode/bin" "$HOME/.local/bin" "$HOME/bin"; do echo "$d" >> "$GITHUB_PATH"; done
+            # The key goes into ~/.config/neusiscode/neusiscode.json under provider.neusiscode.options.apiKey (docs, API Key),
+            # merged into what the installer wrote. It is read from the environment and never printed.
+            python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path.home() / ".config" / "neusiscode" / "neusiscode.json"
+          p.parent.mkdir(parents=True, exist_ok=True)
+          cfg = json.loads(p.read_text()) if p.exists() else {}
+          cfg.setdefault("provider", {}).setdefault("neusiscode", {}).setdefault("options", {})["apiKey"] = os.environ["NEUSIS_MODEL_API_KEY"]
+          p.write_text(json.dumps(cfg, indent=2))
+          p.chmod(0o600)
+          PY
+          fi
+
+      - name: Passes 2 and 3, the AI review and its second check
+        if: env.HAVE_KEY == 'true'
+        id: ai
+        continue-on-error: true   # a model outage must not hide pass 1; the report says what ran
+        working-directory: tooling   # /scan works from the tooling repository's root and takes the app's path
+        shell: bash   # pipefail, as above
+        env:
+          NEUSIS_MODEL_API_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.NEUSIS_MODEL_API_KEY }}   # only read by the claude runner
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}   # the claude runner on a Claude plan
+          MODEL: ${{ vars.NEUSIS_MODEL }}
+        run: |
+          if [ "$AI_RUNNER" = claude ]; then
+            # The same command files, linked at .claude/commands. `-p` is Claude Code's headless mode.
+            claude -p "/scan $GITHUB_WORKSPACE/app" --dangerously-skip-permissions 2>&1 \
+              | python3 ci/public_log.py --only 'pass ' --tail 40 --save "$RUNNER_TEMP/ai.log"
+          elif [ "$AI_RUNNER" = codex ]; then
+            # `codex exec` has no slash commands, so the command file is expanded into the prompt (ci/command_prompt.py).
+            # Bypassing approvals and Codex's own sandbox is what a headless runner needs; the runner VM is the sandbox, and
+            # this job holds no write access to the repository.
+            codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check ${MODEL:+-m "$MODEL"} \
+                "$(python3 ci/command_prompt.py .neusiscode/command/scan.md "$GITHUB_WORKSPACE/app")" </dev/null 2>&1 \
+              | python3 ci/public_log.py --only 'pass ' --tail 40 --save "$RUNNER_TEMP/ai.log"
+          else
+            # `neusiscode run "/scan ."` would send the text as a plain prompt: run.ts only treats `--command <name>` as a slash
+            # command (neusis-code, packages/opencode/src/cli/cmd/run.ts, the `args.command` branch). The message becomes $ARGUMENTS.
+            # --dangerously-skip-permissions auto-approves tool use; without it a headless run auto-rejects every permission.
+            # The transcript quotes files and tool calls, so only the `pass 2:` / `pass 3:` lines and a scrubbed tail reach the log.
+            neusiscode run --command scan --dangerously-skip-permissions ${MODEL:+--model "$MODEL"} "$GITHUB_WORKSPACE/app" 2>&1 \
+              | python3 ci/public_log.py --only 'pass ' --tail 40 --save "$RUNNER_TEMP/ai.log"
+          fi
+          cp "$GITHUB_WORKSPACE/app/.neusis/findings.json" "$GITHUB_WORKSPACE/neusis-findings.json"
+
+      - name: Say what ran
+        id: status
+        if: always()
+        env:
+          AI_OUTCOME: ${{ steps.ai.outcome }}
+        run: |
+          if [ "$HAVE_KEY" != true ]; then status=skipped
+          elif [ "$AI_OUTCOME" = success ]; then status=ok
+          else status=failed; fi
+          echo "ai_status=$status" >> "$GITHUB_OUTPUT"
+          echo "AI review: $status"
+
+      - name: Hand the findings to the report job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: neusis-findings
+          path: neusis-findings.json
+          if-no-files-found: error
+          retention-days: 1   # and `report` deletes it once read: it carries the engines' own rule ids
+
+  report:
+    name: Check run, pull-request comment, code scanning, gate
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+      security-events: write   # only used by path (a)
+      actions: write           # to delete the hand-over artifact once read
+    env:
+      AI_STATUS: ${{ needs.scan.outputs.ai_status }}
+      GH_TOKEN: ${{ github.token }}
+      PR_BASE: origin/${{ github.base_ref }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Check out the pull request, with history for its diff
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the Neusis Security tooling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TOOLING_REPO }}
+          ref: ${{ vars.NEUSIS_TOOLING_REF }}
+          token: ${{ secrets.NEUSIS_TOOLING_TOKEN || github.token }}
+          ssh-key: ${{ secrets.NEUSIS_TOOLING_SSH_KEY }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Fetch the findings
+        uses: actions/download-artifact@v4
+        with:
+          name: neusis-findings
+          path: findings
+
+      - name: Put the store where the scripts read it
+        run: |
+          mkdir -p app/.neusis
+          cp findings/neusis-findings.json app/.neusis/findings.json
+          echo ".neusis/" >> app/.git/info/exclude
+
+      - name: The SARIF
+        run: python3 tooling/scan/sarif_out.py app -o neusis-scan.sarif
+
+      - name: Path (a), GitHub code scanning
+        if: ${{ inputs.code_scanning || vars.NEUSIS_CODE_SCANNING == 'true' }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: neusis-scan.sarif
+          checkout_path: ${{ github.workspace }}/app
+          category: neusis-scan
+
+      - name: The report in the job summary
+        run: |
+          python3 tooling/ci/pr_report.py app --base "$PR_BASE" --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" \
+            --run-url "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Path (b), the check run with annotations
+        continue-on-error: true   # a fork's pull request gets a read-only token; the summary above still has everything
+        run: |
+          python3 tooling/ci/github_check.py app --repo "$REPO" --sha "$HEAD_SHA" --base "$PR_BASE" \
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --details-url "$RUN_URL"
+
+      - name: Path (b), the pull-request comment, one, updated in place
+        continue-on-error: true
+        run: |
+          python3 tooling/ci/pr_report.py app --post --repo "$REPO" --pr "$PR" --base "$PR_BASE" \
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL"
+
+      - name: The gate, fail on a traced AI finding at the threshold or above
+        env:
+          SCOPE: ${{ vars.NEUSIS_GATE_SCOPE || 'all' }}
+        run: python3 tooling/ci/gate.py app --fail-on "$FAIL_ON" --scope "$SCOPE" --base "$PR_BASE"
+
+      - name: Delete the hand-over artifact
+        if: always()
+        continue-on-error: true
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          for id in $(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "neusis-findings") | .id'); do
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id"
+          done
