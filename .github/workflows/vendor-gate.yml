@@ -1,0 +1,63 @@
+# Vendor gate: a vendor's code is scanned by Neusis Scan before it can merge, with no Neusis deployment.
+#
+# Runs on any pull request that touches vendor-code/. The engines alone (no AI review: a vendor drop has no tickets of
+# ours to check it against) and an exit status the job gates on: a finding at FAIL_ON or above fails the check.
+#
+# Reads the Neusis Security tooling from its private repository with the same deploy key and variables as
+# neusis-scan.yml (secret NEUSIS_TOOLING_SSH_KEY, variables NEUSIS_TOOLING_REPO and NEUSIS_TOOLING_REF).
+#
+# This repository is public, so its logs are too: the scan's output goes through the tooling's ci/public_log.py, and no
+# SARIF artifact is kept. The findings show in the job summary and the job log.
+
+name: Vendor gate
+
+on:
+  pull_request:
+    paths:
+      - "vendor-code/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SCAN_DIR: vendor-code   # the vendors' code
+  FAIL_ON: high           # critical | high | medium | low | none
+  TOOLING_REPO: ${{ vars.NEUSIS_TOOLING_REPO || 'Neusis-AI-Org/neusis-security' }}
+
+jobs:
+  neusis-scan:
+    name: Neusis Scan on the vendor's code
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the Neusis Security tooling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TOOLING_REPO }}
+          ref: ${{ vars.NEUSIS_TOOLING_REF }}
+          ssh-key: ${{ secrets.NEUSIS_TOOLING_SSH_KEY }}
+          path: tooling
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v5   # the engines run through uvx; nothing is installed system-wide
+
+      - name: Scan, and fail on a finding at or above the threshold
+        shell: bash   # bash with pipefail, so the pipe does not hide neusis-scan's exit status
+        run: |
+          tooling/bin/neusis-scan "$SCAN_DIR" --fail-on "$FAIL_ON" 2>&1 \
+            | python3 tooling/ci/public_log.py | tee "$RUNNER_TEMP/scan.txt"   # the scrubbed text; the summary is public too
+
+      - name: Put the result in the job summary
+        if: always()
+        run: |
+          {
+            echo '### Neusis Scan on the vendor code'
+            echo '```text'
+            cat "$RUNNER_TEMP/scan.txt" 2>/dev/null || echo 'the scan did not finish; see the job log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

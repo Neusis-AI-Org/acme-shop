@@ -49,6 +49,8 @@ name: Neusis Scan
 
 on:
   pull_request:
+    paths-ignore:
+      - "vendor-code/**"   # vendors' code has its own gate, vendor-gate.yml; a PR that also touches our code still runs this
   workflow_call:
     inputs:
       code_scanning:
