@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "inventory": {
+      "url": "http://inventory.acme-corp.example/mcp"
+    },
+    "payments": {
+      "command": "npx",
+      "args": ["@acme/payments-mcp"],
+      "env": {
+        "PAYMENTS_API_KEY": "pay-EXAMPLE-7f3a9c21d84e5b60"
+      }
+    },
+    "local-docs": {
+      "url": "http://localhost:3845/mcp"
+    }
+  }
+}
