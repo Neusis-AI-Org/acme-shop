@@ -60,9 +60,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ env.TOOLING_REPO }}
-          # TEST ONLY: the check's app-policy support is not on the branch the variable names yet; then set this line back to
-          # ${{ vars.NEUSIS_TOOLING_REF }} (as neusis-scan.yml has it) once that branch has it.
-          ref: claude/ipro/2026-12-12-licence-gh
+          ref: ${{ vars.NEUSIS_TOOLING_REF }}
           token: ${{ secrets.NEUSIS_TOOLING_TOKEN || github.token }}
           ssh-key: ${{ secrets.NEUSIS_TOOLING_SSH_KEY }}
           path: tooling
