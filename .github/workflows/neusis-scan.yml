@@ -1,4 +1,4 @@
-# Neusis Scan on every pull request, with no one at the keyboard (demo act 1, step 11).
+# Neusis Scan on every pull request, and on a schedule over the whole repository, with no one at the keyboard (demo act 1, step 11; the schedule is step 43).
 #
 # A TEMPLATE: copy it to `.github/workflows/neusis-scan.yml` in the repository to scan (the demo app's repo).
 # It checks the Neusis Security tooling out next to the app; see TOOLING below for where that comes from.
@@ -51,6 +51,11 @@ on:
   pull_request:
     paths-ignore:
       - "vendor-code/**"   # vendors' code has its own gate, vendor-gate.yml; a PR that also touches our code still runs this
+  # The scheduled run (demo-prep step 43): the same scan over the whole default branch, its result kept in ONE open
+  # issue. Weekly by default, Monday 13:00 UTC (05:00 PT); a daily run is `0 13 * * *`. `workflow_dispatch` runs it now.
+  schedule:
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
   workflow_call:
     inputs:
       code_scanning:
@@ -217,16 +222,19 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      issues: write            # only used by the scheduled run's issue
       checks: write
       security-events: write   # only used by path (a)
       actions: write           # to delete the hand-over artifact once read
     env:
       AI_STATUS: ${{ needs.scan.outputs.ai_status }}
       GH_TOKEN: ${{ github.token }}
-      PR_BASE: origin/${{ github.base_ref }}
+      # Empty outside a pull request: the scripts then treat nothing as "changed", the whole repository is the scope.
+      PR_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+      IS_PR: ${{ github.event_name == 'pull_request' }}
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Check out the pull request, with history for its diff
@@ -275,18 +283,28 @@ jobs:
             --run-url "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Path (b), the check run with annotations
+        if: env.IS_PR == 'true'   # a scheduled run marks no commit red; its issue is the result
         continue-on-error: true   # a fork's pull request gets a read-only token; the summary above still has everything
         run: |
           python3 tooling/ci/github_check.py app --repo "$REPO" --sha "$HEAD_SHA" --base "$PR_BASE" \
             --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --details-url "$RUN_URL"
 
       - name: Path (b), the pull-request comment, one, updated in place
+        if: env.IS_PR == 'true'
         continue-on-error: true
         run: |
           python3 tooling/ci/pr_report.py app --post --repo "$REPO" --pr "$PR" --base "$PR_BASE" \
             --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL"
 
+      - name: The scheduled run's issue, one, updated in place
+        if: env.IS_PR != 'true'
+        run: |
+          python3 tooling/ci/pr_report.py app --scheduled "$(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')" \
+            --post --repo "$REPO" --issue "Neusis Scan: scheduled findings" \
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL"
+
       - name: The gate, fail on a traced AI finding at the threshold or above
+        if: env.IS_PR == 'true'   # a scheduled run reports in its issue and stays green
         env:
           SCOPE: ${{ vars.NEUSIS_GATE_SCOPE || 'all' }}
         run: python3 tooling/ci/gate.py app --fail-on "$FAIL_ON" --scope "$SCOPE" --base "$PR_BASE"
