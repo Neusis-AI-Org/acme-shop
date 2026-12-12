@@ -1,0 +1,103 @@
+# Neusis Supply Chain: the licence check as a GitHub Actions job. A template: copy it to `.github/workflows/` in the
+# customer's repository. Nothing else is copied; like Neusis Scan (ci/workflows/neusis-scan.yml) it checks the Neusis
+# Security tooling out next to the app, into `tooling/`, and runs `tooling/supply/licence_check.py` from there (stdlib
+# only, no install).
+#
+# It runs on every pull request that touches an npm manifest, adds or changes dependencies against the base branch, looks
+# up each new package's licence and fails the job (exit 1) when the policy denies one. Mark the job `Licence check` as a
+# required status check in the branch protection rules and the pull request cannot merge until the package is replaced
+# or the policy's owner merges a reviewed exception.
+#
+# The policy is the app's own `.neusis/licence-policy.json` if the BASE branch has one, else the tooling's default
+# (`supply/licence-policy.json`, "Proprietary distribution"). It is read at the base on purpose: a pull request that
+# carried its own policy could allow its own package, so an exception counts once it has been merged by itself.
+#
+# Settings, the same as Neusis Scan's (repository variables and secrets; none is read from the pull request):
+#   variable NEUSIS_TOOLING_REPO     the tooling repository, default Neusis-AI-Org/neusis-security.
+#   variable NEUSIS_TOOLING_REF      a branch, tag or commit of the tooling, default its default branch.
+#   secret   NEUSIS_TOOLING_SSH_KEY  a read-only deploy key of the tooling repository, if it is private (the demo repo's way:
+#                                    one repo, no person's token). Or NEUSIS_TOOLING_TOKEN, a token that can read it.
+# A pull request from a fork gets no secrets, so it cannot read a private tooling repository; the job fails there, and
+# the comment is skipped (a fork's token is read-only).
+#
+# The verdict goes to the job log, the job summary and ONE pull-request comment, updated in place (found by its marker, so
+# it never overwrites another bot comment). Drop the comment step and `pull-requests: write` to stay read-only.
+name: Licence check
+
+on:
+  pull_request:
+    paths:
+      - "**/package.json"
+      - "**/package-lock.json"
+      - ".neusis/licence-policy.json"
+
+permissions: {}
+
+concurrency:
+  group: licence-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TOOLING_REPO: ${{ vars.NEUSIS_TOOLING_REPO || 'Neusis-AI-Org/neusis-security' }}
+
+jobs:
+  licences:
+    name: Licence check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # only to post the verdict as a comment
+    steps:
+      - name: Check out the code under review
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 0 # the check reads the base branch's lockfile and policy with git, so it needs the history
+          persist-credentials: false
+
+      - name: Check out the Neusis Security tooling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TOOLING_REPO }}
+          # TEST ONLY: the check's app-policy support is not on the branch the variable names yet; then set this line back to
+          # ${{ vars.NEUSIS_TOOLING_REF }} (as neusis-scan.yml has it) once that branch has it.
+          ref: claude/ipro/2026-12-12-licence-gh
+          token: ${{ secrets.NEUSIS_TOOLING_TOKEN || github.token }}
+          ssh-key: ${{ secrets.NEUSIS_TOOLING_SSH_KEY }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Check the licences of added and changed packages
+        shell: bash
+        env:
+          BASE: origin/${{ github.base_ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The exit code is the check's own (1: a denied licence, 2: it could not run); the verdict is kept for the
+          # summary and the comment either way.
+          set +e
+          python3 tooling/supply/licence_check.py app --base "$BASE" --head "$HEAD" > "$RUNNER_TEMP/verdict.md"
+          code=$?
+          cat "$RUNNER_TEMP/verdict.md"
+          cat "$RUNNER_TEMP/verdict.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+
+      - name: Post the verdict on the pull request
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          [ -s "$RUNNER_TEMP/verdict.md" ] || exit 0   # the check could not run: its error is in the log above
+          marker='<!-- neusis-licence-check -->'
+          { echo "$marker"; cat "$RUNNER_TEMP/verdict.md"; } > "$RUNNER_TEMP/comment.md"
+          id=$(gh api "repos/$GH_REPO/issues/$PR/comments" --paginate \
+                 --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          else
+            gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md"
+          fi
