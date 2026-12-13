@@ -303,6 +303,31 @@ jobs:
             --post --repo "$REPO" --issue "Neusis Scan: scheduled findings" \
             --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL"
 
+      # Act 2 reads this run's findings in Neusis Code (`/finding 1 <this PR's address>`, ci/pr_store.py pull), so
+      # finding N there is the finding this comment numbers N. The hand-over artifact cannot be kept for that (it names
+      # the engines), so this keeps a copy with no engine name and no secret's code; the export refuses, and nothing is
+      # kept, if a name survives. Anyone signed in to GitHub can download a public repository's artifacts.
+      - name: Keep the findings for Neusis Code, without engine names or secrets
+        id: keep
+        if: env.IS_PR == 'true'
+        continue-on-error: true   # act 2 then says no store was kept; act 1 is unaffected
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.base_ref }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 tooling/ci/pr_store.py export app -o neusis-scan-store.json --repo "$REPO" --pr "$PR" \
+            --head-sha "$HEAD_SHA" --head-ref "$HEAD_REF" --base-ref "$BASE_REF" --run-id "$RUN_ID" --run-url "$RUN_URL"
+
+      - name: Upload the kept findings
+        if: env.IS_PR == 'true' && steps.keep.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: neusis-scan-store
+          path: neusis-scan-store.json
+          if-no-files-found: ignore
+          retention-days: 30   # a demo re-runs the check before the meeting if it is older
+
       - name: The gate, fail on a traced AI finding at the threshold or above
         if: env.IS_PR == 'true'   # a scheduled run reports in its issue and stays green
         env:
