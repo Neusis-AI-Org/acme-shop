@@ -17,6 +17,11 @@ export function retrieveBasket () {
     try {
       const id = req.params.id
       const basket = await BasketModel.findOne({ where: { id }, include: [{ model: ProductModel, paranoid: false, as: 'Products' }] })
+      const authenticatedUser = security.authenticatedUsers.from(req)
+      if ((basket != null) && basket.UserId !== authenticatedUser?.data.id) {
+        res.status(403).json({ error: 'Not authorized to access this basket' })
+        return
+      }
       /* jshint eqeqeq:false */
       if (((basket?.Products) != null) && basket.Products.length > 0) {
         for (let i = 0; i < basket.Products.length; i++) {
