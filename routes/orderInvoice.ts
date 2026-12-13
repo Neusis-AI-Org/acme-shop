@@ -21,6 +21,11 @@ export function orderInvoice () {
       res.status(404).json({ status: 'error', data: 'No such order' })
       return
     }
+    const maskedEmail = loggedInUser.data.email.replace(/[aeiou]/gi, '*')
+    if (order.email !== maskedEmail) {
+      res.status(403).json({ status: 'error', data: 'Not your order' })
+      return
+    }
 
     const mupdf = await import('mupdf')
     const doc = new mupdf.PDFDocument()
