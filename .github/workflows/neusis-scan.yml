@@ -38,6 +38,10 @@
 #   variable NEUSIS_KNOWN_SARIF      path inside the app repo to the customer's own scanner results, to mark what is known.
 #   variable NEUSIS_MODEL            provider/model for Neusis Code, default its own routing (neusiscode/auto).
 #
+# WAIVERS (step 48): a committed `neusis-waivers.json` at the app's root accepts findings with a reason, an approver and an
+# expiry; every report step reads it from the checkout, so nothing here is set. A file that does not validate fails the run.
+# TREND (step 46): the scheduled step reads the previous run's ids from the issue's own body (`gh api`), so it needs no input.
+#
 # PUBLIC REPOSITORIES: the job log and the artifacts are readable by anyone. So every step that runs an engine or the
 # model pipes its output through ci/public_log.py, which removes engine names, and the hand-over artifact (it carries
 # the engines' own rule ids) is deleted as soon as `report` has read it.
@@ -113,6 +117,23 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v5   # the engines run through uvx; nothing is installed system-wide
+
+      - name: Pin the Neusis engines
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/neusis-security/engine
+          key: engines-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tooling/scan/engine.lock.json') }}
+
+      - name: Install the pinned Neusis engines
+        shell: bash   # never fails the job: a build that differs is recorded in the scan's store, for the operator
+        run: |
+          python3 tooling/scan/engine_pin.py install 2>&1 | python3 tooling/ci/public_log.py || true
+
+      - name: Install the dependency check
+        shell: bash   # never fails the job: without it pass 1 records the dependency check as missing, for the operator
+        run: |
+          sh tooling/bin/setup --dependencies 2>&1 | python3 tooling/ci/public_log.py || true
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Pass 1, the Neusis engines
         shell: bash   # pipefail: the scan's own exit status, not the log filter's
@@ -229,6 +250,8 @@ jobs:
     env:
       AI_STATUS: ${{ needs.scan.outputs.ai_status }}
       GH_TOKEN: ${{ github.token }}
+      # The gate's scope, read by the summary, the check run and the comment too, so all of them say what the gate does.
+      SCOPE: ${{ vars.NEUSIS_GATE_SCOPE || 'all' }}
       # Empty outside a pull request: the scripts then treat nothing as "changed", the whole repository is the scope.
       PR_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
       IS_PR: ${{ github.event_name == 'pull_request' }}
@@ -280,21 +303,21 @@ jobs:
       - name: The report in the job summary
         run: |
           python3 tooling/ci/pr_report.py app --base "$PR_BASE" --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" \
-            --run-url "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+            --scope "$SCOPE" --run-url "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Path (b), the check run with annotations
         if: env.IS_PR == 'true'   # a scheduled run marks no commit red; its issue is the result
         continue-on-error: true   # a fork's pull request gets a read-only token; the summary above still has everything
         run: |
           python3 tooling/ci/github_check.py app --repo "$REPO" --sha "$HEAD_SHA" --base "$PR_BASE" \
-            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --details-url "$RUN_URL"
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --scope "$SCOPE" --details-url "$RUN_URL"
 
       - name: Path (b), the pull-request comment, one, updated in place
         if: env.IS_PR == 'true'
         continue-on-error: true
         run: |
           python3 tooling/ci/pr_report.py app --post --repo "$REPO" --pr "$PR" --base "$PR_BASE" \
-            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL"
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --scope "$SCOPE" --run-url "$RUN_URL"
 
       - name: The scheduled run's issue, one, updated in place
         if: env.IS_PR != 'true'
@@ -330,8 +353,6 @@ jobs:
 
       - name: The gate, fail on a traced AI finding at the threshold or above
         if: env.IS_PR == 'true'   # a scheduled run reports in its issue and stays green
-        env:
-          SCOPE: ${{ vars.NEUSIS_GATE_SCOPE || 'all' }}
         run: python3 tooling/ci/gate.py app --fail-on "$FAIL_ON" --scope "$SCOPE" --base "$PR_BASE"
 
       - name: Delete the hand-over artifact
