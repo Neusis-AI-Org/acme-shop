@@ -150,6 +150,27 @@ jobs:
             | python3 tooling/ci/public_log.py --save "$RUNNER_TEMP/pass1.log"
           cp app/.neusis/findings.json neusis-findings.json   # a copy outside the hidden folder: artifacts skip those
 
+      # "Fix these first" (supply/fix_first.py): the vulnerable dependencies ranked by CISA's list of flaws attackers have
+      # used and by EPSS, both downloaded whole (about 5 MB) and matched here. Its JSON goes to the report job, which
+      # prints it in the comment; a failure writes {"error": ...}, so the comment says "not ranked", never nothing.
+      # It is uploaded at once, as its own artifact, before the AI pass gets the workspace with every permission: a file
+      # left there until the hand-over could be rewritten by that pass (review, 2026-12-15). The report still checks
+      # every field's shape (supply/fix_first.py from_json), since the lockfile itself is the pull request's.
+      - name: Fix these first, the vulnerable dependencies ranked
+        shell: bash   # never fails the job
+        run: |
+          python3 tooling/supply/fix_first.py "$GITHUB_WORKSPACE/app" --json > neusis-deps.json 2> "$RUNNER_TEMP/deps.err" || true
+          python3 tooling/ci/public_log.py < "$RUNNER_TEMP/deps.err" || true
+
+      - name: Hand the ranking to the report job, before the AI pass
+        continue-on-error: true   # without it the comment prints no dependency section
+        uses: actions/upload-artifact@v4
+        with:
+          name: neusis-deps
+          path: neusis-deps.json
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Install the AI runner
         if: env.HAVE_KEY == 'true'
         id: install
@@ -259,6 +280,7 @@ jobs:
       PR: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      DEPS: findings/neusis-deps.json   # the scan job's dependency ranking; absent, the report prints no section
     steps:
       - name: Check out the pull request, with history for its diff
         uses: actions/checkout@v4
@@ -283,6 +305,13 @@ jobs:
           name: neusis-findings
           path: findings
 
+      - name: Fetch the dependency ranking
+        continue-on-error: true   # absent, the report prints no dependency section
+        uses: actions/download-artifact@v4
+        with:
+          name: neusis-deps
+          path: findings
+
       - name: Put the store where the scripts read it
         run: |
           mkdir -p app/.neusis
@@ -303,7 +332,7 @@ jobs:
       - name: The report in the job summary
         run: |
           python3 tooling/ci/pr_report.py app --base "$PR_BASE" --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" \
-            --scope "$SCOPE" --run-url "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+            --scope "$SCOPE" --run-url "$RUN_URL" --deps "$DEPS" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Path (b), the check run with annotations
         if: env.IS_PR == 'true'   # a scheduled run marks no commit red; its issue is the result
@@ -317,14 +346,14 @@ jobs:
         continue-on-error: true
         run: |
           python3 tooling/ci/pr_report.py app --post --repo "$REPO" --pr "$PR" --base "$PR_BASE" \
-            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --scope "$SCOPE" --run-url "$RUN_URL"
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --scope "$SCOPE" --run-url "$RUN_URL" --deps "$DEPS"
 
       - name: The scheduled run's issue, one, updated in place
         if: env.IS_PR != 'true'
         run: |
           python3 tooling/ci/pr_report.py app --scheduled "$(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')" \
             --post --repo "$REPO" --issue "Neusis Scan: scheduled findings" \
-            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL"
+            --ai-status "$AI_STATUS" --fail-on "$FAIL_ON" --run-url "$RUN_URL" --deps "$DEPS"
 
       # Act 2 reads this run's findings in Neusis Code (`/finding 1 <this PR's address>`, ci/pr_store.py pull), so
       # finding N there is the finding this comment numbers N. The hand-over artifact cannot be kept for that (it names
@@ -361,6 +390,6 @@ jobs:
         env:
           RUN_ID: ${{ github.run_id }}
         run: |
-          for id in $(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "neusis-findings") | .id'); do
+          for id in $(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "neusis-findings" or .name == "neusis-deps") | .id'); do
             gh api -X DELETE "repos/$REPO/actions/artifacts/$id"
           done
