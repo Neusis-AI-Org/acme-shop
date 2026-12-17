@@ -31,12 +31,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
 
       - name: Check out the Neusis Security tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           repository: ${{ env.TOOLING_REPO }}
           ref: ${{ vars.NEUSIS_TOOLING_REF }}
@@ -44,7 +44,7 @@ jobs:
           path: tooling
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v5   # the engines run through uvx; nothing is installed system-wide
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2; the engines run through uvx; nothing is installed system-wide
 
       - name: Scan, and fail on a finding at or above the threshold
         shell: bash   # bash with pipefail, so the pipe does not hide neusis-scan's exit status
