@@ -101,13 +101,13 @@ jobs:
       AI_RUNNER: ${{ vars.NEUSIS_AI_RUNNER || 'neusiscode' }}
     steps:
       - name: Check out the code under review
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           path: app
           persist-credentials: false
 
       - name: Check out the Neusis Security tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           repository: ${{ env.TOOLING_REPO }}
           ref: ${{ vars.NEUSIS_TOOLING_REF }}
@@ -116,18 +116,19 @@ jobs:
           path: tooling
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v5   # the engines run through uvx; nothing is installed system-wide
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2; the engines run through uvx; nothing is installed system-wide
 
       - name: Pin the Neusis engines
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ~/.cache/neusis-security/engine
-          key: engines-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tooling/scan/engine.lock.json') }}
+          key: engines-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tooling/scan/engine.lock.json', 'tooling/scan/dockerfiles.lock.json') }}
 
       - name: Install the pinned Neusis engines
         shell: bash   # never fails the job: a build that differs is recorded in the scan's store, for the operator
         run: |
           python3 tooling/scan/engine_pin.py install 2>&1 | python3 tooling/ci/public_log.py || true
+          python3 tooling/scan/dockerfiles.py install 2>&1 | python3 tooling/ci/public_log.py || true
 
       - name: Install the dependency check
         shell: bash   # never fails the job: without it pass 1 records the dependency check as missing, for the operator
@@ -164,7 +165,7 @@ jobs:
 
       - name: Hand the ranking to the report job, before the AI pass
         continue-on-error: true   # without it the comment prints no dependency section
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: neusis-deps
           path: neusis-deps.json
@@ -249,7 +250,7 @@ jobs:
 
       - name: Hand the findings to the report job
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: neusis-findings
           path: neusis-findings.json
@@ -283,14 +284,14 @@ jobs:
       DEPS: findings/neusis-deps.json   # the scan job's dependency ranking; absent, the report prints no section
     steps:
       - name: Check out the pull request, with history for its diff
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           path: app
           fetch-depth: 0
           persist-credentials: false
 
       - name: Check out the Neusis Security tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           repository: ${{ env.TOOLING_REPO }}
           ref: ${{ vars.NEUSIS_TOOLING_REF }}
@@ -300,14 +301,14 @@ jobs:
           persist-credentials: false
 
       - name: Fetch the findings
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: neusis-findings
           path: findings
 
       - name: Fetch the dependency ranking
         continue-on-error: true   # absent, the report prints no dependency section
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: neusis-deps
           path: findings
@@ -323,7 +324,7 @@ jobs:
 
       - name: Path (a), GitHub code scanning
         if: ${{ inputs.code_scanning || vars.NEUSIS_CODE_SCANNING == 'true' }}
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6  # v3.39.5
         with:
           sarif_file: neusis-scan.sarif
           checkout_path: ${{ github.workspace }}/app
@@ -373,7 +374,7 @@ jobs:
 
       - name: Upload the kept findings
         if: env.IS_PR == 'true' && steps.keep.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: neusis-scan-store
           path: neusis-scan-store.json

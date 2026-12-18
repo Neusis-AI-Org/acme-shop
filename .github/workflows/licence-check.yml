@@ -50,14 +50,14 @@ jobs:
       pull-requests: write # only to post the verdict as a comment
     steps:
       - name: Check out the code under review
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           path: app
           fetch-depth: 0 # the check reads the base branch's lockfile and policy with git, so it needs the history
           persist-credentials: false
 
       - name: Check out the Neusis Security tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           repository: ${{ env.TOOLING_REPO }}
           ref: ${{ vars.NEUSIS_TOOLING_REF }}
