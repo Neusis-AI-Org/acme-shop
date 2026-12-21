@@ -244,9 +244,9 @@ jobs:
         working-directory: tooling
         run: |
           if [ -f "$RUNNER_TEMP/ai-usage.json" ]; then
-            python3 scan/estimate.py "$GITHUB_WORKSPACE/app" --record "$RUNNER_TEMP/ai-usage.json" >> "$GITHUB_STEP_SUMMARY"
+            python3 scan/estimate.py "$GITHUB_WORKSPACE/app" --record "$RUNNER_TEMP/ai-usage.json" | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            echo "AI review cost: not reported by this runner." >> "$GITHUB_STEP_SUMMARY"
+            echo "AI review cost: not reported by this runner." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Say what ran
