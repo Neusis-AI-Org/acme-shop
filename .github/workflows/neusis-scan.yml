@@ -38,6 +38,16 @@
 #   variable NEUSIS_KNOWN_SARIF      path inside the app repo to the customer's own scanner results, to mark what is known.
 #   variable NEUSIS_MODEL            provider/model for Neusis Code, default its own routing (neusiscode/auto).
 #
+# THE CHEAPER MODEL FOR PASS 4 (optional, off unless NEUSIS_VALIDATOR_RUNNER is set; scan/validate.py --configured):
+#   variable NEUSIS_VALIDATOR_RUNNER   'openai': any OpenAI-compatible endpoint, the Neusis gateway or your own. (The CLI
+#                                      runners, claude, codex and agy, need their own login on the runner and are not
+#                                      installed by this workflow; set to one of them, the step says so and skips.)
+#   variable NEUSIS_VALIDATOR_MODEL    the endpoint's model name (e.g. a Gemini route on the gateway).
+#   variable NEUSIS_VALIDATOR_BASE_URL the endpoint, e.g. https://<gateway>/v1.
+#   secret   NEUSIS_VALIDATOR_KEY      its key, given to that one step only, never to the AI pass.
+# It judges pass 1's findings before the AI pass: its "real" is recorded, its "false" only proposed for pass 4's model to
+# confirm, and code-execution or critical findings are never proposed false. It runs only when the AI pass will.
+#
 # WAIVERS (step 48): a committed `neusis-waivers.json` at the app's root accepts findings with a reason, an approver and an
 # expiry; every report step reads it from the checkout, so nothing here is set. A file that does not validate fails the run.
 # TREND (step 46): the scheduled step reads the previous run's ids from the issue's own body (`gh api`), so it needs no input.
@@ -74,6 +84,8 @@ on:
       CODEX_AUTH_JSON:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      NEUSIS_VALIDATOR_KEY:
         required: false
 
 permissions: {}
@@ -172,6 +184,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+      # Pass 4's first look, on a cheaper model (scan/validate.py, build G). Its own step, so its key is in no other
+      # step's environment, least of all the AI pass's, which reads the pull request's code with every permission.
+      # /scan runs pass 1 again and starts its store fresh, so the verdicts go to a file in the runner's temp folder,
+      # keyed by finding and code; /scan's own `validate.py --configured` applies them (NEUSIS_VALIDATOR_VERDICTS in
+      # the AI step below) and calls no model. A failure here costs nothing but the saving: pass 4 then checks all.
+      - name: Pass 4's first look, a cheaper model
+        if: env.HAVE_KEY == 'true' && vars.NEUSIS_VALIDATOR_RUNNER != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        working-directory: tooling
+        shell: bash   # pipefail, as above
+        env:
+          NEUSIS_VALIDATOR_RUNNER: ${{ vars.NEUSIS_VALIDATOR_RUNNER }}
+          NEUSIS_VALIDATOR_MODEL: ${{ vars.NEUSIS_VALIDATOR_MODEL }}
+          NEUSIS_VALIDATOR_BASE_URL: ${{ vars.NEUSIS_VALIDATOR_BASE_URL }}
+          NEUSIS_VALIDATOR_KEY: ${{ secrets.NEUSIS_VALIDATOR_KEY }}
+        run: |
+          python3 scan/validate.py "$GITHUB_WORKSPACE/app" --configured --save "$RUNNER_TEMP/neusis-verdicts.json" 2>&1 \
+            | python3 ci/public_log.py
+
       - name: Install the AI runner
         if: env.HAVE_KEY == 'true'
         id: install
@@ -215,6 +247,8 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}   # the claude runner on a Claude plan
           MODEL: ${{ vars.NEUSIS_MODEL }}
           AI_KIND: ${{ github.event_name == 'pull_request' && 'pr' || 'review' }}
+          # The cheaper model's verdicts, if its step above ran: a file, never its key. Absent, /scan's step says so.
+          NEUSIS_VALIDATOR_VERDICTS: ${{ vars.NEUSIS_VALIDATOR_RUNNER != '' && format('{0}/neusis-verdicts.json', runner.temp) || '' }}
         run: |
           if [ "$AI_RUNNER" = claude ]; then
             # The same command files, linked at .claude/commands. `-p` is Claude Code's headless mode. Its event stream
