@@ -2,7 +2,7 @@
 FROM node:24
 WORKDIR /worker
 COPY package*.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --ignore-scripts
 COPY . .
 ARG PAYMENT_API_KEY
 ENV PAYMENT_API_KEY=$PAYMENT_API_KEY
