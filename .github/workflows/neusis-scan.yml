@@ -3,15 +3,18 @@
 # A TEMPLATE: copy it to `.github/workflows/neusis-scan.yml` in the repository to scan (the demo app's repo).
 # It checks the Neusis Security tooling out next to the app; see TOOLING below for where that comes from.
 #
-# Two jobs, split on purpose. The pull request's code is untrusted, and the AI pass reads it with every tool permission
+# Two jobs, split on purpose (and a third, `images`, only where NEUSIS_IMAGE_BUILDS is set). The pull request's code is untrusted, and the AI pass reads it with every tool permission
 # granted (headless runs cannot ask). So job `scan` holds the model key and NO write access to the repository, and
 # job `report` holds write access and never runs the model or the app's code. They meet in one artifact, a JSON file
 # that `report` only parses.
 #
 #   scan    pass 1 (engines) -> pass 2 + 3 (AI review and its second check, only if the model key is set)
+#   images  builds the container images named in NEUSIS_IMAGE_BUILDS and lists their vulnerable packages. Building runs the
+#           pull request's own code, so this job holds no key and no write access; its result is a file `report` parses.
 #   report  SARIF -> code scanning (path a, if `code_scanning`)
 #           check run with annotations + ONE pull-request comment, updated in place (path b, works on any repo)
-#           then fails the job on a traced high or critical AI finding
+#           then fails the job on a traced high or critical AI finding, a model file that runs code, or a high or critical
+#           vulnerability in a built image (fixed or not) when the pull request changes its Dockerfile (or scope is `all`)
 #
 # Why two ways to show findings (probed 2026-12-10): code-scanning SARIF upload is free only on PUBLIC repositories; a
 # private one needs GitHub Code Security, and the Neusis-AI-Org organisation is on the free plan. Path (b) needs neither.
@@ -36,6 +39,8 @@
 #   variable NEUSIS_FAIL_ON          critical | high (default) | medium | low.
 #   variable NEUSIS_GATE_SCOPE       'all' (default: any traced finding in the repo) or 'changed' (only ones this PR touches).
 #   variable NEUSIS_KNOWN_SARIF      path inside the app repo to the customer's own scanner results, to mark what is known.
+#   variable NEUSIS_IMAGE_BUILDS     Dockerfiles to build and check, "path[:context], …" (context: the repository's root if
+#                                    not named). Unset: no image is built. A path the repository lacks is skipped.
 #   variable NEUSIS_MODEL            provider/model for Neusis Code, default its own routing (neusiscode/auto).
 #
 # THE CHEAPER MODEL FOR PASS 4 (optional, off unless NEUSIS_VALIDATOR_RUNNER is set; scan/validate.py --configured):
@@ -304,9 +309,58 @@ jobs:
           if-no-files-found: error
           retention-days: 1   # and `report` deletes it once read: it carries the engines' own rule ids
 
+  images:
+    name: Container images, built and read
+    if: vars.NEUSIS_IMAGE_BUILDS != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code to build
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          path: app
+          persist-credentials: false   # the build runs this code: no token may be left on disk
+
+      - name: Check out the Neusis Security tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          repository: ${{ env.TOOLING_REPO }}
+          ref: ${{ vars.NEUSIS_TOOLING_REF }}
+          token: ${{ secrets.NEUSIS_TOOLING_TOKEN || github.token }}
+          ssh-key: ${{ secrets.NEUSIS_TOOLING_SSH_KEY }}
+          path: tooling
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2; the pinned programs' signatures are checked through uvx
+
+      - name: Install the image check
+        shell: bash   # never fails the job: what is missing is said in the result
+        run: |
+          python3 tooling/supply/image_scan.py install 2>&1 | python3 tooling/ci/public_log.py || true
+
+      - name: Build the images and list what in them is vulnerable
+        shell: bash
+        env:
+          IMAGE_BUILDS: ${{ vars.NEUSIS_IMAGE_BUILDS }}
+        run: |
+          python3 tooling/supply/image_scan.py build "$GITHUB_WORKSPACE/app" --images "$IMAGE_BUILDS" \
+            --out neusis-images.json 2>&1 | python3 tooling/ci/public_log.py
+
+      - name: Hand the result to the report job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: neusis-images
+          path: neusis-images.json
+          if-no-files-found: ignore
+          retention-days: 1
+
   report:
     name: Check run, pull-request comment, code scanning, gate
-    needs: scan
+    needs: [scan, images]
+    # `images` is skipped where no image is named, and a skipped need would skip this job too; a failed one is reported.
+    if: ${{ !cancelled() && needs.scan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -365,6 +419,19 @@ jobs:
           mkdir -p app/.neusis
           cp findings/neusis-findings.json app/.neusis/findings.json
           echo ".neusis/" >> app/.git/info/exclude
+
+      - name: Fetch the image check's result
+        if: needs.images.result != 'skipped'
+        continue-on-error: true   # absent, the next step records the images as not checked
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: neusis-images
+          path: findings
+
+      # After the AI pass, on purpose: it neither pays for hundreds of image packages nor can drop one.
+      - name: Join the image check's result to the findings
+        if: needs.images.result != 'skipped'
+        run: python3 tooling/scan/neusis_scan.py images app findings/neusis-images.json
 
       - name: The SARIF
         run: python3 tooling/scan/sarif_out.py app -o neusis-scan.sarif
@@ -438,6 +505,6 @@ jobs:
         env:
           RUN_ID: ${{ github.run_id }}
         run: |
-          for id in $(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "neusis-findings" or .name == "neusis-deps") | .id'); do
+          for id in $(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "neusis-findings" or .name == "neusis-deps" or .name == "neusis-images") | .id'); do
             gh api -X DELETE "repos/$REPO/actions/artifacts/$id"
           done
